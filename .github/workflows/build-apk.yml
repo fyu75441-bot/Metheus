@@ -1,4 +1,3 @@
-
 name: Build Metheus APK
 
 on:
@@ -6,6 +5,8 @@ on:
   push:
     paths:
       - ".github/workflows/build-apk.yml"
+      - "app/src/**"
+      - "app/build.gradle*"
 
 permissions:
   contents: read
@@ -26,8 +27,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Cache debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: metheus-debug-keystore-v1
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Patch test applicationIdSuffix
+        run: |
+          if [ -f app/build.gradle.kts ]; then
+            sed -i -E 's/(defaultConfig[[:space:]]*\{)/\1\n        applicationIdSuffix = ".test"/' app/build.gradle.kts
+          elif [ -f app/build.gradle ]; then
+            sed -i -E 's/(defaultConfig[[:space:]]*\{)/\1\n        applicationIdSuffix ".test"/' app/build.gradle
+          else
+            echo "app/build.gradle not found"
+            exit 1
+          fi
 
       - name: Build APK
         run: |
@@ -37,8 +55,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: metheus-github-debug-apk
+          name: metheus-test-debug-apk
           path: app/build/outputs/apk/github/debug/*.apk
           if-no-files-found: error
           retention-days: 7
-
