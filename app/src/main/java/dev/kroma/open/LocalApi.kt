@@ -55,11 +55,18 @@ object LocalApi {
         stop()
         return runCatching {
             val s = ServerSocket(); s.reuseAddress = true
-            s.bind(InetSocketAddress(if (lan) InetAddress.getByName("0.0.0.0") else InetAddress.getLoopbackAddress(), port))
+            s.bind(InetSocketAddress(if (lan) InetAddress.getByName("0.0.0.0") else InetAddress.getByName("127.0.0.1"), port))
             server = s
             thread(name = "kroma-api", isDaemon = true) {
-                while (!s.isClosed) { val c = runCatching { s.accept() }.getOrNull() ?: break
-                    thread(isDaemon = true) { runCatching { serve(c) }.onFailure { Logs.add("local API: ${it.message}") } } }
+                while (!s.isClosed) {
+                    val c = runCatching { s.accept() }.getOrNull() ?: break
+                    Logs.add("local API accepted ${c.remoteSocketAddress}")
+                    thread(name = "kroma-api-client", isDaemon = true) {
+                        runCatching { serve(c) }.onFailure {
+                            Logs.add("local API request failed: ${it.javaClass.simpleName}: ${it.message}")
+                        }
+                    }
+                }
             }
             Logs.add("local API on ${if (lan) "0.0.0.0" else "127.0.0.1"}:$port"); true
         }.getOrElse { Logs.add("local API could not start: ${it.message}"); false }
@@ -76,8 +83,16 @@ object LocalApi {
     private fun serve(c: Socket) = c.use { sock ->
         sock.soTimeout = 30_000
         val inp = BufferedInputStream(sock.getInputStream()); val out = sock.getOutputStream()
-        val parts = (readLine(inp) ?: return@use).split(" ")
-        if (parts.size < 2) return@use
+        val requestLine = readLine(inp) ?: run {
+            Logs.add("local API: empty request")
+            return@use
+        }
+        Logs.add("local API request line received")
+        val parts = requestLine.split(" ")
+        if (parts.size < 2) {
+            Logs.add("local API: malformed request line")
+            return@use
+        }
         var len = 0; var chunked = false
         while (true) { val h = readLine(inp) ?: break; if (h.isEmpty()) break
             val k = h.indexOf(':'); if (k <= 0) continue
@@ -85,6 +100,7 @@ object LocalApi {
             if (name.equals("content-length", true)) len = v.toIntOrNull() ?: 0
             if (name.equals("transfer-encoding", true) && v.contains("chunked", true)) chunked = true
             if (name.equals("expect", true) && v.equals("100-continue", true)) { out.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.ISO_8859_1)); out.flush() } }
+        Logs.add("local API headers read; body length=$len chunked=$chunked")
         val buf = java.io.ByteArrayOutputStream()
         fun take(n: Int): Boolean { if (buf.size() + n > 64 shl 20) return false; val b = ByteArray(n); var got = 0
             while (got < n) { val r = inp.read(b, got, n - got); if (r < 0) break; got += r }; buf.write(b, 0, got); return true }
@@ -93,7 +109,11 @@ object LocalApi {
                 if (n == 0) { readLine(inp); break }; if (!take(n)) { ok = false; break }; readLine(inp) }; ok }
         if (!fits) { send(out, 413, err("request too large")); return@use }
         sock.soTimeout = 0       // a picture takes minutes
-        route(parts[0].uppercase(), parts[1].substringBefore('?').trimEnd('/').ifEmpty { "/" }, buf.toString("UTF-8"), out)
+        val method = parts[0].uppercase()
+        val path = parts[1].substringBefore('?').trimEnd('/').ifEmpty { "/" }
+        Logs.add("local API routing $method $path")
+        route(method, path, buf.toString("UTF-8"), out)
+        Logs.add("local API response sent for $method $path")
     }
 
     private fun head(code: Int, type: String, len: Long?) = buildString {
