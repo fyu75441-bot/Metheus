@@ -145,7 +145,7 @@ object LocalApi {
             get && path == "/last.png" -> { val f = act?.lastFile?.takeIf { it.isFile }
                 if (f == null) send(out, 404, err("no picture yet")) else { val b = f.readBytes()
                     out.write(head(200, "image/png", b.size.toLong()).toByteArray(Charsets.ISO_8859_1)); out.write(b); out.flush() } }
-            get && (path == "/health" || path == "/internal/ping") -> send(out, 200, JSONObject().put("status", "ok").put("model", modelName()).toString())
+            get && (path == "/health" || path == "/internal/ping") -> send(out, 200, JSONObject().put("status", "ok").toString())
             path == "/sdapi/v1/options" -> send(out, 200, if (get) JSONObject().put("sd_model_checkpoint", modelName()).put("sd_vae", "Automatic")
                 .put("CLIP_stop_at_last_layers", 1).toString() else "{}")     // a model chosen there is not taken: the screen's draws
             get && path == "/sdapi/v1/sd-models" -> send(out, 200, JSONArray().put(JSONObject().put("title", modelName()).put("model_name", modelName())
