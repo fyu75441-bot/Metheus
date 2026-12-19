@@ -126,7 +126,25 @@ object LocalApi {
     }
     private fun send(out: OutputStream, code: Int, body: String, type: String = "application/json") {
         val b = body.toByteArray(Charsets.UTF_8)
-        out.write(head(code, "$type; charset=utf-8", b.size.toLong()).toByteArray(Charsets.ISO_8859_1)); out.write(b); out.flush()
+        var stage = "prepare"
+        Logs.add("local API send begin code=$code bytes=${b.size}")
+        try {
+            val h = head(code, "$type; charset=utf-8", b.size.toLong()).toByteArray(Charsets.ISO_8859_1)
+            stage = "headers"
+            Logs.add("local API send headers begin bytes=${h.size}")
+            out.write(h)
+            Logs.add("local API send headers written")
+            stage = "body"
+            Logs.add("local API send body begin bytes=${b.size}")
+            out.write(b)
+            Logs.add("local API send body written")
+            stage = "flush"
+            out.flush()
+            Logs.add("local API send flush complete")
+        } catch (e: Exception) {
+            Logs.add("local API send failed at $stage: ${e.javaClass.simpleName}: ${e.message}")
+            throw e
+        }
     }
     private fun err(m: String) = JSONObject().put("error", m).put("detail", m).toString()
 
