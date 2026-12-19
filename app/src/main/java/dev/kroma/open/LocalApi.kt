@@ -130,14 +130,13 @@ object LocalApi {
         Logs.add("local API send begin code=$code bytes=${b.size}")
         try {
             val h = head(code, "$type; charset=utf-8", b.size.toLong()).toByteArray(Charsets.ISO_8859_1)
-            stage = "headers"
-            Logs.add("local API send headers begin bytes=${h.size}")
-            out.write(h)
-            Logs.add("local API send headers written")
-            stage = "body"
-            Logs.add("local API send body begin bytes=${b.size}")
-            out.write(b)
-            Logs.add("local API send body written")
+            val response = ByteArray(h.size + b.size)
+            System.arraycopy(h, 0, response, 0, h.size)
+            System.arraycopy(b, 0, response, h.size, b.size)
+            stage = "response"
+            Logs.add("local API send combined begin bytes=${response.size} headers=${h.size} body=${b.size}")
+            out.write(response)
+            Logs.add("local API send combined written")
             stage = "flush"
             out.flush()
             Logs.add("local API send flush complete")
