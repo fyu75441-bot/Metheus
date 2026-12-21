@@ -68,6 +68,29 @@ object LocalApi {
                     }
                 }
             }
+            // Diagnostic only: verify that this app process can connect to its own HTTP listener and read the reply.
+            // This distinguishes an app-local socket problem from cross-app (Termux -> Metheus) loopback behavior.
+            thread(name = "kroma-api-loopback-selftest", isDaemon = true) {
+                runCatching {
+                    Socket().use { probe ->
+                        probe.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 3000)
+                        probe.soTimeout = 3000
+                        probe.getOutputStream().write(
+                            "GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n".toByteArray(Charsets.ISO_8859_1)
+                        )
+                        probe.getOutputStream().flush()
+                        val bytes = java.io.ByteArrayOutputStream()
+                        val chunk = ByteArray(512)
+                        while (bytes.size() < 4096) {
+                            val n = probe.getInputStream().read(chunk)
+                            if (n < 0) break
+                            bytes.write(chunk, 0, n)
+                        }
+                        val reply = bytes.toByteArray().toString(Charsets.ISO_8859_1)
+                        Logs.add("local API selftest received bytes=${bytes.size()} status=${reply.lineSequence().firstOrNull() ?: "EMPTY"}")
+                    }
+                }.onFailure { Logs.add("local API selftest failed: ${it.javaClass.simpleName}: ${it.message}") }
+            }
             Logs.add("local API on ${if (lan) "0.0.0.0" else "127.0.0.1"}:$port"); true
         }.getOrElse { Logs.add("local API could not start: ${it.message}"); false }
     }
