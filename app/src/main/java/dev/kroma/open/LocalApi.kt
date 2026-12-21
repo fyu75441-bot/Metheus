@@ -82,6 +82,8 @@ object LocalApi {
 
     private fun serve(c: Socket) = c.use { sock ->
         sock.soTimeout = 30_000
+        sock.tcpNoDelay = true
+        Logs.add("local API socket state connected=${sock.isConnected} closed=${sock.isClosed} inputShutdown=${sock.isInputShutdown} outputShutdown=${sock.isOutputShutdown} sendBuffer=${runCatching { sock.sendBufferSize }.getOrDefault(-1)}")
         val inp = BufferedInputStream(sock.getInputStream()); val out = sock.getOutputStream()
         val requestLine = readLine(inp) ?: run {
             Logs.add("local API: empty request")
@@ -113,6 +115,11 @@ object LocalApi {
         val path = parts[1].substringBefore('?').trimEnd('/').ifEmpty { "/" }
         Logs.add("local API routing $method $path")
         route(method, path, buf.toString("UTF-8"), out)
+        Logs.add("local API route returned for $method $path; socket connected=${sock.isConnected} closed=${sock.isClosed} outputShutdown=${sock.isOutputShutdown}")
+        // Connection: close is already advertised. Half-close the write side explicitly so the peer gets
+        // a TCP FIN after the response bytes, rather than relying only on close() at the end of use{}.
+        runCatching { sock.shutdownOutput(); Logs.add("local API output shutdown complete for $method $path") }
+            .onFailure { Logs.add("local API output shutdown failed: ${it.javaClass.simpleName}: ${it.message}") }
         Logs.add("local API response sent for $method $path")
     }
 
