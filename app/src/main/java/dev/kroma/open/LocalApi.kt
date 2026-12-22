@@ -114,6 +114,18 @@ object LocalApi {
     }
     @Synchronized fun stop() { server?.let { runCatching { it.close() }; Logs.add("local API off") }; server = null }
 
+    // Diagnostic snapshot only: do not alter socket options or routing while investigating loopback replies.
+    private fun socketDiagnostics(sock: Socket): String = buildString {
+        append("local=${runCatching { sock.localSocketAddress }.getOrNull()}")
+        append(" remote=${runCatching { sock.remoteSocketAddress }.getOrNull()}")
+        append(" bound=${sock.isBound} connected=${sock.isConnected} closed=${sock.isClosed}")
+        append(" inputShutdown=${sock.isInputShutdown} outputShutdown=${sock.isOutputShutdown}")
+        append(" localPort=${runCatching { sock.localPort }.getOrDefault(-1)} remotePort=${runCatching { sock.port }.getOrDefault(-1)}")
+        append(" sendBuffer=${runCatching { sock.sendBufferSize }.getOrDefault(-1)} receiveBuffer=${runCatching { sock.receiveBufferSize }.getOrDefault(-1)}")
+        append(" tcpNoDelay=${runCatching { sock.tcpNoDelay }.getOrDefault(false)} keepAlive=${runCatching { sock.keepAlive }.getOrDefault(false)}")
+        append(" soLinger=${runCatching { sock.soLinger }.getOrDefault(-1)} channel=${runCatching { sock.channel }.getOrNull()}")
+    }
+
     // ------------------------------------------------------------------ HTTP (one request a connection)
 
     private fun readLine(i: InputStream): String? {
@@ -124,8 +136,8 @@ object LocalApi {
     private fun serve(c: Socket) = c.use { sock ->
         sock.soTimeout = 30_000
         sock.tcpNoDelay = true
-        Logs.add("local API socket state connected=${sock.isConnected} closed=${sock.isClosed} inputShutdown=${sock.isInputShutdown} outputShutdown=${sock.isOutputShutdown} sendBuffer=${runCatching { sock.sendBufferSize }.getOrDefault(-1)}")
         val inp = BufferedInputStream(sock.getInputStream()); val out = sock.getOutputStream()
+        Logs.add("local API accepted socket details: ${socketDiagnostics(sock)} inputStream=${inp.javaClass.name} outputStream=${out.javaClass.name}")
         val requestLine = readLine(inp) ?: run {
             Logs.add("local API: empty request")
             return@use
@@ -154,9 +166,9 @@ object LocalApi {
         sock.soTimeout = 0       // a picture takes minutes
         val method = parts[0].uppercase()
         val path = parts[1].substringBefore('?').trimEnd('/').ifEmpty { "/" }
-        Logs.add("local API routing $method $path")
+        Logs.add("local API routing $method $path; socket before route: ${socketDiagnostics(sock)}")
         route(method, path, buf.toString("UTF-8"), out)
-        Logs.add("local API route returned for $method $path; socket connected=${sock.isConnected} closed=${sock.isClosed} outputShutdown=${sock.isOutputShutdown}")
+        Logs.add("local API route returned for $method $path; socket after route: ${socketDiagnostics(sock)}")
         // Connection: close is already advertised. Half-close the write side explicitly so the peer gets
         // a TCP FIN after the response bytes, rather than relying only on close() at the end of use{}.
         runCatching { sock.shutdownOutput(); Logs.add("local API output shutdown complete for $method $path") }
