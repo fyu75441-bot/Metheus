@@ -31,7 +31,7 @@ class ApiService : Service() {
             .setContentTitle(tr(R.string.local_api_on)).setContentText((if (lan) "0.0.0.0" else "127.0.0.1") + ":" + port)
             .setOngoing(true).setContentIntent(open).build()
         if (Build.VERSION.SDK_INT >= 34) startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(ID, n)
-        if (!LocalApi.start(lan, port)) { stopSelf() }
+        if (!LocalApi.start(lan, port, this)) { stopSelf() }
         return START_NOT_STICKY
     }
 

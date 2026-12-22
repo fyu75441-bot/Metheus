@@ -1,5 +1,9 @@
 package dev.kroma.open
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LocalServerSocket
+import android.net.NetworkCapabilities
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -48,9 +52,17 @@ object LocalApi {
     /** the activity whose screen a request draws with (set on its start, cleared when it goes) */
     @Volatile var act: MainActivity? = null
     private var server: ServerSocket? = null
+    // Patch 9 (loopback bypass): the same HTTP API also on an abstract-namespace Unix socket
+    // (@metheus_api, no IP stack / VPN routing involved) and on a guarded second TCP port
+    // (port+1, bound to all interfaces but only peers that are this phone itself are served),
+    // because on the test phone Termux -> 127.0.0.1 requests arrive but replies never return.
+    private var localServer: LocalServerSocket? = null
+    private var guardServer: ServerSocket? = null
+    @Volatile private var ownIps: Set<String> = emptySet()
+    const val LOCAL_NAME = "metheus_api"
     val on get() = server?.isClosed == false
 
-    @Synchronized fun start(lan: Boolean, at: Int = PORT): Boolean {
+    @Synchronized fun start(lan: Boolean, at: Int = PORT, ctx: Context? = null): Boolean {
         port = at
         stop()
         return runCatching {
@@ -109,10 +121,114 @@ object LocalApi {
                     Logs.add("local API selftest failed at " + System.currentTimeMillis() + " elapsedMs=" + (System.currentTimeMillis() - startedAt) + ": " + it.javaClass.simpleName + ": " + it.message)
                 }
             }
+            logNetworks(ctx)
+            startAbstract()
+            if (!lan) startGuarded()
+            reverseProbe()
             Logs.add("local API on ${if (lan) "0.0.0.0" else "127.0.0.1"}:$port"); true
         }.getOrElse { Logs.add("local API could not start: ${it.message}"); false }
     }
-    @Synchronized fun stop() { server?.let { runCatching { it.close() }; Logs.add("local API off") }; server = null }
+    @Synchronized fun stop() {
+        server?.let { runCatching { it.close() }; Logs.add("local API off") }; server = null
+        localServer?.let { runCatching { it.close() } }; localServer = null
+        guardServer?.let { runCatching { it.close() } }; guardServer = null
+    }
+
+    /** Every network the system shows this app, with transports: is a VPN the active network, and what else exists? */
+    private fun logNetworks(ctx: Context?) {
+        if (ctx == null) { Logs.add("local API networks: no context"); return }
+        runCatching {
+            Logs.add("local API app targetSdk=${ctx.applicationInfo.targetSdkVersion} sdk=${android.os.Build.VERSION.SDK_INT}")
+            val cm = ctx.getSystemService(ConnectivityManager::class.java)
+            val ips = mutableSetOf<String>()
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n)
+                val lp = cm.getLinkProperties(n)
+                val transports = listOf(
+                    NetworkCapabilities.TRANSPORT_WIFI to "wifi", NetworkCapabilities.TRANSPORT_CELLULAR to "cell",
+                    NetworkCapabilities.TRANSPORT_VPN to "vpn", NetworkCapabilities.TRANSPORT_ETHERNET to "eth",
+                ).filter { caps?.hasTransport(it.first) == true }.joinToString("+") { it.second }
+                val addrs = lp?.linkAddresses?.map { it.address.hostAddress ?: "?" } ?: emptyList()
+                addrs.filter { ':' !in it }.forEach { ips += it }
+                Logs.add("local API network $n transports=$transports iface=${lp?.interfaceName} addrs=$addrs active=${n == cm.activeNetwork}")
+            }
+            ownIps = ips
+            Logs.add("local API own IPv4 addresses: $ips")
+        }.onFailure { Logs.add("local API networks failed: ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
+    /** Abstract-namespace Unix socket: same HTTP, but no IP routing, so a VPN cannot swallow the reply. */
+    private fun startAbstract() {
+        runCatching {
+            val ls = LocalServerSocket(LOCAL_NAME); localServer = ls
+            Logs.add("local API abstract socket @$LOCAL_NAME listening")
+            thread(name = "kroma-api-abstract", isDaemon = true) {
+                while (true) {
+                    val c = runCatching { ls.accept() }.getOrNull() ?: break
+                    thread(name = "kroma-api-abstract-client", isDaemon = true) {
+                        val peer = runCatching { c.peerCredentials }.getOrNull()
+                        Logs.add("local API abstract accepted peer uid=${peer?.uid} pid=${peer?.pid}")
+                        runCatching {
+                            c.soTimeout = 30_000
+                            serveStreams(c.inputStream, c.outputStream, "abstract", { ms -> runCatching { c.soTimeout = ms } }) {
+                                runCatching { c.shutdownOutput() }
+                            }
+                        }.onFailure { Logs.add("local API abstract request failed: ${it.javaClass.simpleName}: ${it.message}") }
+                        runCatching { c.close() }
+                    }
+                }
+            }
+        }.onFailure { Logs.add("local API abstract socket could not start: ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
+    /**
+     * Second TCP listener on port+1 via the phone's own interface addresses (e.g. its Wi-Fi IP).
+     * Bound to all interfaces only so the phone can reach itself that way; any peer that is not
+     * this phone (loopback or one of its own addresses) is dropped before a byte is read.
+     */
+    private fun startGuarded() {
+        runCatching {
+            val gs = ServerSocket(); gs.reuseAddress = true
+            gs.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port + 1))
+            guardServer = gs
+            Logs.add("local API guarded self-only listener on 0.0.0.0:${port + 1} (own ips $ownIps)")
+            thread(name = "kroma-api-guarded", isDaemon = true) {
+                while (!gs.isClosed) {
+                    val c = runCatching { gs.accept() }.getOrNull() ?: break
+                    val peerIp = (c.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress ?: "?"
+                    if (peerIp != "127.0.0.1" && peerIp !in ownIps) {
+                        Logs.add("local API guarded dropped non-self peer $peerIp")
+                        runCatching { c.close() }; continue
+                    }
+                    Logs.add("local API guarded accepted self peer $peerIp")
+                    thread(name = "kroma-api-guarded-client", isDaemon = true) {
+                        runCatching { serve(c) }.onFailure {
+                            Logs.add("local API guarded request failed: ${it.javaClass.simpleName}: ${it.message}")
+                        }
+                    }
+                }
+            }
+        }.onFailure { Logs.add("local API guarded listener could not start: ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
+    /** Reverse direction check: can this app read a reply from a server in another app (Termux on 8765)? */
+    private fun reverseProbe() {
+        thread(name = "kroma-api-reverse-probe", isDaemon = true) {
+            val t0 = System.currentTimeMillis()
+            runCatching {
+                Socket().use { probe ->
+                    probe.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 8765), 3000)
+                    probe.soTimeout = 5000
+                    probe.getOutputStream().write("GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                    probe.getOutputStream().flush()
+                    val first = readLine(BufferedInputStream(probe.getInputStream()))
+                    Logs.add("local API reverse probe 127.0.0.1:8765 first line: $first elapsedMs=${System.currentTimeMillis() - t0}")
+                }
+            }.onFailure {
+                Logs.add("local API reverse probe 127.0.0.1:8765 failed (only meaningful if a Termux server is running there): ${it.javaClass.simpleName}: ${it.message}")
+            }
+        }
+    }
 
     // Diagnostic snapshot only: do not alter socket options or routing while investigating loopback replies.
     private fun socketDiagnostics(sock: Socket): String = buildString {
@@ -136,17 +252,29 @@ object LocalApi {
     private fun serve(c: Socket) = c.use { sock ->
         sock.soTimeout = 30_000
         sock.tcpNoDelay = true
-        val inp = BufferedInputStream(sock.getInputStream()); val out = sock.getOutputStream()
-        Logs.add("local API accepted socket details: ${socketDiagnostics(sock)} inputStream=${inp.javaClass.name} outputStream=${out.javaClass.name}")
-        val requestLine = readLine(inp) ?: run {
-            Logs.add("local API: empty request")
-            return@use
+        Logs.add("local API accepted socket details: ${socketDiagnostics(sock)}")
+        serveStreams(sock.getInputStream(), sock.getOutputStream(), "tcp ${sock.remoteSocketAddress}",
+            { ms -> sock.soTimeout = ms }) {
+            // Connection: close is already advertised. Half-close the write side explicitly so the peer gets
+            // a TCP FIN after the response bytes, rather than relying only on close() at the end of use{}.
+            runCatching { sock.shutdownOutput(); Logs.add("local API output shutdown complete") }
+                .onFailure { Logs.add("local API output shutdown failed: ${it.javaClass.simpleName}: ${it.message}") }
         }
-        Logs.add("local API request line received")
+    }
+
+    /** One HTTP request over any stream pair: TCP loopback, the guarded self-only port, or the abstract socket. */
+    private fun serveStreams(rawIn: InputStream, out: OutputStream, label: String,
+                             setTimeout: (Int) -> Unit, shutdown: () -> Unit) {
+        val inp = BufferedInputStream(rawIn)
+        val requestLine = readLine(inp) ?: run {
+            Logs.add("local API ($label): empty request")
+            return
+        }
+        Logs.add("local API ($label) request line received")
         val parts = requestLine.split(" ")
         if (parts.size < 2) {
-            Logs.add("local API: malformed request line")
-            return@use
+            Logs.add("local API ($label): malformed request line")
+            return
         }
         var len = 0; var chunked = false
         while (true) { val h = readLine(inp) ?: break; if (h.isEmpty()) break
@@ -155,25 +283,22 @@ object LocalApi {
             if (name.equals("content-length", true)) len = v.toIntOrNull() ?: 0
             if (name.equals("transfer-encoding", true) && v.contains("chunked", true)) chunked = true
             if (name.equals("expect", true) && v.equals("100-continue", true)) { out.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.ISO_8859_1)); out.flush() } }
-        Logs.add("local API headers read; body length=$len chunked=$chunked")
+        Logs.add("local API ($label) headers read; body length=$len chunked=$chunked")
         val buf = java.io.ByteArrayOutputStream()
         fun take(n: Int): Boolean { if (buf.size() + n > 64 shl 20) return false; val b = ByteArray(n); var got = 0
             while (got < n) { val r = inp.read(b, got, n - got); if (r < 0) break; got += r }; buf.write(b, 0, got); return true }
         val fits = if (!chunked) take(len) else run { var ok = true
             while (true) { val n = (readLine(inp) ?: break).substringBefore(';').trim().toIntOrNull(16) ?: break
                 if (n == 0) { readLine(inp); break }; if (!take(n)) { ok = false; break }; readLine(inp) }; ok }
-        if (!fits) { send(out, 413, err("request too large")); return@use }
-        sock.soTimeout = 0       // a picture takes minutes
+        if (!fits) { send(out, 413, err("request too large")); shutdown(); return }
+        setTimeout(0)       // a picture takes minutes
         val method = parts[0].uppercase()
         val path = parts[1].substringBefore('?').trimEnd('/').ifEmpty { "/" }
-        Logs.add("local API routing $method $path; socket before route: ${socketDiagnostics(sock)}")
+        Logs.add("local API ($label) routing $method $path")
         route(method, path, buf.toString("UTF-8"), out)
-        Logs.add("local API route returned for $method $path; socket after route: ${socketDiagnostics(sock)}")
-        // Connection: close is already advertised. Half-close the write side explicitly so the peer gets
-        // a TCP FIN after the response bytes, rather than relying only on close() at the end of use{}.
-        runCatching { sock.shutdownOutput(); Logs.add("local API output shutdown complete for $method $path") }
-            .onFailure { Logs.add("local API output shutdown failed: ${it.javaClass.simpleName}: ${it.message}") }
-        Logs.add("local API response sent for $method $path")
+        Logs.add("local API ($label) route returned for $method $path")
+        shutdown()
+        Logs.add("local API ($label) response sent for $method $path")
     }
 
     private fun head(code: Int, type: String, len: Long?) = buildString {
