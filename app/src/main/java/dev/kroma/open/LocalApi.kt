@@ -69,27 +69,45 @@ object LocalApi {
                 }
             }
             // Diagnostic only: verify that this app process can connect to its own HTTP listener and read the reply.
-            // This distinguishes an app-local socket problem from cross-app (Termux -> Metheus) loopback behavior.
+            // Use real CRLF delimiters and stop at Content-Length; do not wait for EOF/connection teardown.
             thread(name = "kroma-api-loopback-selftest", isDaemon = true) {
+                val startedAt = System.currentTimeMillis()
                 runCatching {
                     Socket().use { probe ->
                         probe.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 3000)
-                        probe.soTimeout = 3000
-                        probe.getOutputStream().write(
-                            "GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n".toByteArray(Charsets.ISO_8859_1)
-                        )
+                        probe.soTimeout = 10_000
+                        val request = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                        val requestBytes = request.toByteArray(Charsets.ISO_8859_1)
+                        Logs.add("local API selftest connected at " + System.currentTimeMillis() + " readTimeout=" + probe.soTimeout + " requestBytes=" + requestBytes.size + " crlfTerminated=" + request.endsWith("\r\n\r\n"))
+                        probe.getOutputStream().write(requestBytes)
                         probe.getOutputStream().flush()
-                        val bytes = java.io.ByteArrayOutputStream()
-                        val chunk = ByteArray(512)
-                        while (bytes.size() < 4096) {
-                            val n = probe.getInputStream().read(chunk)
-                            if (n < 0) break
-                            bytes.write(chunk, 0, n)
+                        Logs.add("local API selftest request written at " + System.currentTimeMillis())
+                        val input = BufferedInputStream(probe.getInputStream())
+                        val status = readLine(input) ?: throw java.io.IOException("empty HTTP status line")
+                        Logs.add("local API selftest status received at " + System.currentTimeMillis() + ": " + status)
+                        var contentLength = -1
+                        while (true) {
+                            val header = readLine(input) ?: throw java.io.IOException("EOF while reading response headers")
+                            if (header.isEmpty()) break
+                            val colon = header.indexOf(':')
+                            if (colon > 0 && header.substring(0, colon).equals("Content-Length", true)) {
+                                contentLength = header.substring(colon + 1).trim().toIntOrNull() ?: -1
+                            }
                         }
-                        val reply = bytes.toByteArray().toString(Charsets.ISO_8859_1)
-                        Logs.add("local API selftest received bytes=${bytes.size()} status=${reply.lineSequence().firstOrNull() ?: "EMPTY"}")
+                        Logs.add("local API selftest headers complete at " + System.currentTimeMillis() + " contentLength=" + contentLength)
+                        if (contentLength < 0) throw java.io.IOException("missing or invalid Content-Length")
+                        val body = ByteArray(contentLength)
+                        var offset = 0
+                        while (offset < body.size) {
+                            val count = input.read(body, offset, body.size - offset)
+                            if (count < 0) throw java.io.IOException("EOF in response body after " + offset + "/" + contentLength + " bytes")
+                            offset += count
+                        }
+                        Logs.add("local API selftest received bytes=" + (status.toByteArray(Charsets.ISO_8859_1).size + contentLength) + " status=" + status + " bodyBytes=" + offset + " elapsedMs=" + (System.currentTimeMillis() - startedAt))
                     }
-                }.onFailure { Logs.add("local API selftest failed: ${it.javaClass.simpleName}: ${it.message}") }
+                }.onFailure {
+                    Logs.add("local API selftest failed at " + System.currentTimeMillis() + " elapsedMs=" + (System.currentTimeMillis() - startedAt) + ": " + it.javaClass.simpleName + ": " + it.message)
+                }
             }
             Logs.add("local API on ${if (lan) "0.0.0.0" else "127.0.0.1"}:$port"); true
         }.getOrElse { Logs.add("local API could not start: ${it.message}"); false }
